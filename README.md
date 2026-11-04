@@ -1,0 +1,119 @@
+# OnMind-XFM — eXpress File Manager
+
+UI-agnostic service to manage files in S3-compatible storage: browse, upload,
+rename, move and delete through a JSON API plus signed transfer URLs. It runs
+against a real S3 bucket (cloud/Lambda) or a local directory (dev/container)
+with the same contract in both modes.
+
+- Bun + Hono, no build step.
+- Runs as a container (`bun src/dev.js`) or as an AWS Lambda
+  (`src/lambda.handler`, Node.js 24).
+- Two storage modes:
+  - `files` — local directory (`XFM_DATA_DIR`), signed `/content` URLs.
+  - `s3` — private bucket, real S3 presigned PUT/GET URLs.
+
+Any client can use it: send `x-api-key`, read JSON, and transfer bytes against
+the presigned URLs. There is no UI or frontend dependency in this repository.
+
+## API
+
+All API routes require `x-api-key` when `XFM_API_KEY` is set. `/health`,
+`/` and `/content` are exempt (`/content` has its own HMAC signature).
+
+| Method | Path | Body / query | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/health` | — | Liveness (`{ ok, env, mode }`) |
+| `GET` | `/config` | — | Mode, root, upload limit, TTL |
+| `GET` | `/files` | `path`, `cursor`, `limit` | List one folder (`folders`, `files`, `next`) |
+| `GET` | `/files/stat` | `path` | Stat one entry |
+| `POST` | `/files/folder` | `{ path }` | Create folder |
+| `POST` | `/files/move` | `{ from, to, overwrite? }` | Rename/move (folders too) |
+| `DELETE` | `/files` | `path`, `recursive` | Delete file or folder |
+| `POST` | `/files/upload-url` | `{ path, contentType?, size? }` | Signed PUT URL |
+| `POST` | `/files/download-url` | `{ path, filename? }` | Signed GET URL |
+| `GET` | `/content` | signed query | Download (files mode) |
+| `PUT` | `/content` | signed query | Upload (files mode) |
+
+Errors are `{ "error": { "code": "...", "message": "..." } }`.
+
+### Paths
+
+Paths are relative to the storage root, `/`-separated, with no `..`, no control
+characters, and no leading slash. Validation lives in `src/paths.js`; the same
+canonical path is used as an S3 key or a filesystem path, and the filesystem
+adapter re-checks that the resolved path stays inside `XFM_DATA_DIR`
+(symlinks are refused).
+
+### Uploads
+
+1. `POST /files/upload-url` with the file size.
+2. The server rejects files above `XFM_MAX_UPLOAD_MB` (default 20).
+3. In `s3` mode the presigned PUT pins `ContentLength`, so S3 itself rejects a
+   different size. In `files` mode the signature covers the size and the write
+   stream aborts if it is exceeded.
+4. The client `PUT`s the bytes to the returned URL with the returned headers.
+
+Downloads are always served as `Content-Disposition: attachment` with
+`X-Content-Type-Options: nosniff`, so an uploaded HTML/SVG cannot run on the
+XFM/S3 origin.
+
+## Local (files mode)
+
+```bash
+bun install
+cp .env.example .env      # optional
+bun run dev               # http://localhost:8793
+```
+
+```bash
+curl -s localhost:8793/health
+curl -s -X POST localhost:8793/files/folder \
+  -H 'content-type: application/json' -d '{"path":"docs"}'
+curl -s -X POST localhost:8793/files/upload-url \
+  -H 'content-type: application/json' \
+  -d '{"path":"docs/hello.txt","contentType":"text/plain","size":5}'
+# PUT the bytes to the returned URL, then:
+curl -s 'localhost:8793/files?path=docs'
+```
+
+## Container
+
+```bash
+docker build -t onmind-xfm .
+docker run --rm -p 8793:8793 \
+  -e XFM_SECRET=change-me \
+  -v xfm-data:/data onmind-xfm
+```
+
+`XFM_MODE=files`, `XFM_DATA_DIR=/data/files`. Set `XFM_API_KEY` to require the
+key from clients, and `XFM_CORS_ORIGINS` when browsers upload/download across
+origins.
+
+## AWS (S3 mode)
+
+```bash
+cd cdk
+bun install          # or npm install
+cdk deploy -c corsOrigins=https://app.example.com
+```
+
+The stack creates a private bucket (`BLOCK_ALL`, SSE-S3, SSL-only) with a CORS
+rule for browser presigned transfers, a Lambda (`src/lambda.handler`,
+Node.js 24) and an HTTP API. Set `XFM_API_KEY` in the environment when
+deploying so the key never lands in `cdk.json`.
+
+Useful context: `bucketPrefix`, `root` (`XFM_ROOT`), `maxUploadMb`,
+`presignTtl`, `removalPolicy=destroy` for throwaway envs, `localEndpoint` for
+S3 emulators (Floci/LocalStack/RustFS).
+
+Outputs: `ApiEndpoint`, `ApiId`, `FunctionName`, `FilesBucket`.
+
+## Tests
+
+```bash
+bun test
+```
+
+Covers path validation, filesystem storage (pagination, size limits, signed
+URLs) and the full HTTP contract (auth, upload/download, rename, delete,
+traversal, tampering).

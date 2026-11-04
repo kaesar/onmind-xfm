@@ -1,0 +1,9 @@
+node_modules/
+dist/
+files/
+cdk/cdk.out/
+cdk/cdk.context.json
+.env
+.dev.vars
+*.log
+.DS_Store

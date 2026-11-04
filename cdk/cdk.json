@@ -1,0 +1,12 @@
+{
+  "app": "node bin/app.js",
+  "context": {
+    "bucketPrefix": "",
+    "xfmEnv": "production",
+    "removalPolicy": "retain",
+    "terminationProtection": "false",
+    "corsOrigins": "",
+    "apiKey": "",
+    "localEndpoint": ""
+  }
+}
