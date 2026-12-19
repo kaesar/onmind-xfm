@@ -16,6 +16,8 @@
 //   corsOrigins       comma list → XFM_CORS_ORIGINS and the bucket CORS rule.
 //                     Empty = "*" (presigned URLs are already unguessable).
 //   root              XFM_ROOT: logical root inside the bucket (default "")
+//                     Objects live under XFM_S3_PREFIX (hardcoded "files/") +
+//                     root + path, so the full key is files/<root>/<path>.
 //   maxUploadMb       XFM_MAX_UPLOAD_MB (default 20)
 //   presignTtl        XFM_PRESIGN_TTL seconds (default 900)
 //   localEndpoint     emulator URL → AWS_ENDPOINT_URL + XFM_S3_ENDPOINT

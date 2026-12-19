@@ -23,7 +23,7 @@ All API routes require `x-api-key` when `XFM_API_KEY` is set. `/health`,
 | Method | Path | Body / query | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | Liveness (`{ ok, env, mode }`) |
-| `GET` | `/config` | — | Mode, root, upload limit, TTL |
+| `GET` | `/config` | — | Mode, root, prefix, upload limit, TTL |
 | `GET` | `/files` | `path`, `cursor`, `limit` | List one folder (`folders`, `files`, `next`) |
 | `GET` | `/files/stat` | `path` | Stat one entry |
 | `POST` | `/files/folder` | `{ path }` | Create folder |
@@ -36,6 +36,22 @@ All API routes require `x-api-key` when `XFM_API_KEY` is set. `/health`,
 
 Errors are `{ "error": { "code": "...", "message": "..." } }`.
 
+### Listing and move contract
+
+- Listings sort folders first, then files, both by code-point name order in
+  every mode.
+- `cursor`/`next` is opaque to clients; `files` and `s3` paginate with the
+  same composite cursor, so pages never skip or repeat entries.
+- `GET /files/stat` resolves folders (`isFolder: true`) in both modes. In
+  `s3` mode a folder exists when its zero-byte `<path>/` marker or any child
+  object exists.
+- `POST /files/move`: a missing source returns 404; moving a path into itself
+  or a descendant returns 400 `invalid_path`; an existing destination
+  returns 409 unless it is a file and `overwrite: true`. In `s3` mode folders
+  are copied object by object, the source is deleted only after every copy
+  succeeds, partial destination copies are rolled back on failure and single
+  objects above 5 GB are rejected with 413 `too_large`.
+
 ### Paths
 
 Paths are relative to the storage root, `/`-separated, with no `..`, no control
@@ -43,6 +59,11 @@ characters, and no leading slash. Validation lives in `src/paths.js`; the same
 canonical path is used as an S3 key or a filesystem path, and the filesystem
 adapter re-checks that the resolved path stays inside `XFM_DATA_DIR`
 (symlinks are refused).
+
+In `s3` mode the object key is
+`XFM_S3_PREFIX` + `XFM_ROOT` + path: `XFM_S3_PREFIX` is the physical namespace
+inside the bucket and `XFM_ROOT` is the logical root inside it. In `files`
+mode the path is `XFM_DATA_DIR` + `XFM_ROOT` + path.
 
 ### Uploads
 
@@ -106,6 +127,13 @@ Useful context: `bucketPrefix`, `root` (`XFM_ROOT`), `maxUploadMb`,
 `presignTtl`, `removalPolicy=destroy` for throwaway envs, `localEndpoint` for
 S3 emulators (Floci/LocalStack/RustFS).
 
+The stack sets `XFM_S3_PREFIX=files/`, so objects live under
+`files/<root>/<path>`. Migration note: earlier versions parsed
+`XFM_S3_PREFIX` but ignored it, so objects written by an older deployment (or
+any deployment that also set `XFM_ROOT`) may live at the bucket root or under
+a different key. Either move them under `files/` once or deploy with
+`XFM_S3_PREFIX=""` to keep the previous layout.
+
 Outputs: `ApiEndpoint`, `ApiId`, `FunctionName`, `FilesBucket`.
 
 ## Tests
@@ -114,6 +142,17 @@ Outputs: `ApiEndpoint`, `ApiId`, `FunctionName`, `FilesBucket`.
 bun test
 ```
 
-Covers path validation, filesystem storage (pagination, size limits, signed
-URLs) and the full HTTP contract (auth, upload/download, rename, delete,
-traversal, tampering).
+Covers path validation, the shared listing/pagination contract, filesystem
+storage, the S3 adapter against an in-memory S3 client and the full HTTP
+contract (auth, upload/download, rename, delete, traversal, tampering).
+
+An optional integration test runs against any S3-compatible backend when both
+`XFM_TEST_S3_ENDPOINT` and `XFM_TEST_S3_BUCKET` are set (plus `AWS_ACCESS_KEY_ID`
+/ `AWS_SECRET_ACCESS_KEY`):
+
+```bash
+XFM_TEST_S3_ENDPOINT=http://localhost:9000 \
+XFM_TEST_S3_BUCKET=xfm-test \
+AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
+bun test test/s3.integration.test.js
+```

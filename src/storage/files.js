@@ -5,12 +5,17 @@
 // cannot escape the root.
 
 import { createReadStream, createWriteStream } from "node:fs";
-import { lstat, mkdir, readdir, rename, rm, unlink } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, rename, rm, unlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { baseName, XfmError } from "../paths.js";
 import { signedContentUrl } from "../sign.js";
+import { fileEntry, folderEntry, paginate } from "./listing.js";
+
+function etagFor(info) {
+  return `${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}`;
+}
 
 export function filesStorage(cfg) {
   const base = resolve(cfg.files.dir);
@@ -51,7 +56,7 @@ export function filesStorage(cfg) {
       if (cfg.files.hideDotFiles && entry.name.startsWith(".")) continue;
       const child = path ? `${path}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        items.push({ kind: "folder", name: entry.name, path: child });
+        items.push(folderEntry(child));
         continue;
       }
       if (!entry.isFile()) continue;
@@ -61,38 +66,17 @@ export function filesStorage(cfg) {
       } catch {
         continue;
       }
-      items.push({
-        kind: "file",
-        name: entry.name,
-        path: child,
-        size: info.size,
-        lastModified: info.mtime.toISOString(),
-        etag: null,
-        contentType: null,
-      });
+      items.push(
+        fileEntry(child, {
+          size: info.size,
+          lastModified: info.mtime.toISOString(),
+          etag: etagFor(info),
+          contentType: null,
+        }),
+      );
     }
 
-    // Code-point order (not locale order) so the `cursor` comparison below is
-    // consistent with the sort and pagination never skips or repeats entries.
-    // Folders come first, so the cursor is a composite "0:<name>" / "1:<name>"
-    // key; comparing bare names would skip files after the folder block.
-    const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-    const sortKey = (item) => `${item.kind === "folder" ? "0" : "1"}:${item.name}`;
-    items.sort((a, b) => (a.kind === b.kind ? byName(a, b) : a.kind === "folder" ? -1 : 1));
-
-    let start = 0;
-    if (cursor) {
-      const index = items.findIndex((item) => sortKey(item) > cursor);
-      start = index < 0 ? items.length : index;
-    }
-    const slice = items.slice(start, start + limit);
-    const next = start + slice.length < items.length ? sortKey(slice[slice.length - 1]) : null;
-
-    return {
-      folders: slice.filter((item) => item.kind === "folder").map(({ kind, ...rest }) => rest),
-      files: slice.filter((item) => item.kind === "file").map(({ kind, ...rest }) => rest),
-      next,
-    };
+    return paginate(items, { cursor, limit });
   }
 
   async function stat(path) {
@@ -114,7 +98,7 @@ export function filesStorage(cfg) {
       isFolder,
       size: isFolder ? 0 : info.size,
       lastModified: info.mtime.toISOString(),
-      etag: null,
+      etag: isFolder ? null : etagFor(info),
       contentType: null,
     };
   }
@@ -141,8 +125,16 @@ export function filesStorage(cfg) {
       if (missing(error)) throw new XfmError("Source not found.", 404, "not_found");
       throw error;
     }
-    await mkdir(dirname(abs(to)), { recursive: true });
-    await rename(source, abs(to));
+    const target = abs(to);
+    await mkdir(dirname(target), { recursive: true });
+    try {
+      await rename(source, target);
+    } catch (error) {
+      if (error.code !== "EXDEV") throw error;
+      // Volumes can be different (e.g. bind mounts): fall back to copy+delete.
+      await cp(source, target, { recursive: true, force: false, errorOnExist: true });
+      await rm(source, { recursive: true, force: false });
+    }
     return { from, to };
   }
 

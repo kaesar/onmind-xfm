@@ -14,6 +14,7 @@ import { contentDisposition, guessType, safeFilename } from "./content-type.js";
 import { baseName, normalizePath, requirePath, XfmError } from "./paths.js";
 import { verifyContentSignature } from "./sign.js";
 import { storageFromConfig } from "./storage/index.js";
+import { isDescendant } from "./storage/listing.js";
 
 function safeEqual(left, right) {
   const a = Buffer.from(String(left));
@@ -94,6 +95,7 @@ export function createApp(env = process.env, deps = {}) {
     c.json({
       mode: store.mode,
       root: cfg.root,
+      prefix: store.mode === "s3" ? cfg.s3.prefix : "",
       maxUploadMb: Math.round(cfg.maxUploadBytes / 1024 / 1024),
       presignTtl: cfg.presignTtl,
       pageSize: cfg.pageSize,
@@ -132,6 +134,14 @@ export function createApp(env = process.env, deps = {}) {
     const from = requirePath(data.from);
     const to = requirePath(data.to);
     if (from === to) throw new XfmError("Source and destination are the same.", 400, "bad_request");
+
+    const source = await store.stat(from);
+    if (!source) {
+      return c.json({ error: { code: "not_found", message: "Source not found." } }, 404);
+    }
+    if (isDescendant(from, to)) {
+      throw new XfmError("Cannot move a path into itself.", 400, "invalid_path");
+    }
 
     const existing = await store.stat(to);
     if (existing) {
