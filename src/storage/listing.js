@@ -62,6 +62,21 @@ export function isDescendant(parent, child) {
   return parent !== child && child.startsWith(parent ? `${parent}/` : "");
 }
 
+// Internal bookkeeping (metadata sidecars, staged blocks) lives under reserved
+// `.xfm-*` path segments. Adapters never expose those entries in listings and
+// the Blob facade rejects user paths that use them.
+export const INTERNAL_PREFIX = ".xfm-";
+
+export function isInternalName(name) {
+  return String(name || "").startsWith(INTERNAL_PREFIX);
+}
+
+export function isInternalPath(path) {
+  return String(path || "")
+    .split("/")
+    .some((segment) => isInternalName(segment));
+}
+
 export function tooManyObjects() {
   return new XfmError(
     `Folder has more than ${MAX_FOLDER_OBJECTS} objects; operate on a subfolder.`,

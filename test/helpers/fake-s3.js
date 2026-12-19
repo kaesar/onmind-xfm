@@ -13,12 +13,18 @@ export function createFakeS3({
   const commands = [];
   const stamp = () => new Date("2026-01-02T03:04:05.000Z");
 
+  function bodyBuffer(body) {
+    if (Buffer.isBuffer(body)) return Buffer.from(body);
+    if (body instanceof Uint8Array) return Buffer.from(body);
+    return Buffer.from(body === undefined || body === null ? "" : String(body));
+  }
+
   function put(key, body = "", { contentType = "application/octet-stream", metadata = {} } = {}) {
-    const buffer = Buffer.isBuffer(body) ? Buffer.from(body) : Buffer.from(String(body));
+    const buffer = bodyBuffer(body);
     objects.set(key, {
       body: buffer,
       contentType,
-      metadata,
+      metadata: { ...metadata },
       etag: createHash("md5").update(buffer).digest("hex"),
       lastModified: stamp(),
     });
@@ -105,6 +111,41 @@ export function createFakeS3({
         const object = objects.get(input.Key);
         return { ETag: `"${object.etag}"` };
       }
+      case "GetObjectCommand": {
+        const object = objects.get(input.Key);
+        if (!object) throw notFound("NoSuchKey");
+        let body = object.body;
+        let contentRange;
+        if (input.Range) {
+          const match = /^bytes=(\d+)-(\d*)$/.exec(String(input.Range));
+          if (!match) {
+            const error = new Error("InvalidRange");
+            error.name = "InvalidRange";
+            error.$metadata = { httpStatusCode: 416 };
+            throw error;
+          }
+          const start = Number(match[1]);
+          const end = match[2] === "" ? object.body.length - 1 : Number(match[2]);
+          if (start >= object.body.length || end < start) {
+            const error = new Error("InvalidRange");
+            error.name = "InvalidRange";
+            error.$metadata = { httpStatusCode: 416 };
+            throw error;
+          }
+          const clamped = Math.min(end, object.body.length - 1);
+          body = object.body.subarray(start, clamped + 1);
+          contentRange = `bytes ${start}-${clamped}/${object.body.length}`;
+        }
+        return {
+          Body: body,
+          ContentLength: body.length,
+          ...(contentRange ? { ContentRange: contentRange } : {}),
+          ContentType: object.contentType,
+          ETag: `"${object.etag}"`,
+          LastModified: object.lastModified,
+          Metadata: { ...object.metadata },
+        };
+      }
       case "CopyObjectCommand": {
         const parts = String(input.CopySource || "").split("/");
         const sourceBucket = parts[0];
@@ -117,10 +158,14 @@ export function createFakeS3({
           error.name = "InternalError";
           throw error;
         }
+        const replace = input.MetadataDirective === "REPLACE";
         objects.set(input.Key, {
           ...source,
           body: Buffer.from(source.body),
-          metadata: { ...source.metadata },
+          contentType: replace
+            ? input.ContentType || source.contentType
+            : source.contentType,
+          metadata: replace ? { ...(input.Metadata || {}) } : { ...source.metadata },
           lastModified: stamp(),
         });
         return {

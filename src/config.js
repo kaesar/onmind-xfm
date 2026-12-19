@@ -52,6 +52,12 @@ export function configFromEnv(env = process.env) {
     throw new Error("xfm: files mode requires XFM_SECRET outside dev");
   }
 
+  const blobAccount = String(env.XFM_BLOB_ACCOUNT || "xfm").toLowerCase();
+  const blobKey = String(env.XFM_BLOB_KEY || "");
+  if (envName !== "dev" && !blobKey) {
+    throw new Error("xfm: Azure Blob facade requires XFM_BLOB_KEY outside dev");
+  }
+
   const defaultOrigins =
     envName === "dev" ? "http://localhost:4200,http://localhost:3000" : "";
   const cors = list(env.XFM_CORS_ORIGINS ?? defaultOrigins);
@@ -70,6 +76,11 @@ export function configFromEnv(env = process.env) {
     presignTtl: num(env.XFM_PRESIGN_TTL, 900),
     pageSize: num(env.XFM_PAGE_SIZE, 200),
     cors,
+    blob: {
+      account: blobAccount,
+      key: blobKey,
+      requireAuth: Boolean(blobKey) || envName !== "dev",
+    },
     files: {
       dir: String(env.XFM_DATA_DIR || "./files"),
       hideDotFiles: bool(env.XFM_HIDE_DOTFILES, false),

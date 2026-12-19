@@ -1,9 +1,9 @@
 // OnMind-XFM HTTP API (Hono).
 //
 // Auth: `x-api-key` for every API route (when XFM_API_KEY is set), except
-// /health and /content. /content is protected by an HMAC signature because it
-// is called by the browser directly (files mode), exactly like an S3 presigned
-// URL would be.
+// /health, /content and /blob. /content is protected by an HMAC signature
+// because it is called by the browser directly (files mode), exactly like an
+// S3 presigned URL would be. /blob enforces Azure Shared Key auth.
 
 import { timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
@@ -13,8 +13,9 @@ import { configFromEnv } from "./config.js";
 import { contentDisposition, guessType, safeFilename } from "./content-type.js";
 import { baseName, normalizePath, requirePath, XfmError } from "./paths.js";
 import { verifyContentSignature } from "./sign.js";
+import { createBlobApp } from "./facade/blob/index.js";
 import { storageFromConfig } from "./storage/index.js";
-import { isDescendant } from "./storage/listing.js";
+import { isDescendant, isInternalPath } from "./storage/listing.js";
 
 function safeEqual(left, right) {
   const a = Buffer.from(String(left));
@@ -28,6 +29,16 @@ async function jsonBody(c) {
   } catch {
     throw new XfmError("Invalid JSON body.", 400, "bad_request");
   }
+}
+
+// Reserved `.xfm-*` entries are internal storage bookkeeping (metadata
+// sidecars, block staging); public API paths may never address them.
+function publicPath(input) {
+  const path = requirePath(input);
+  if (isInternalPath(path)) {
+    throw new XfmError("Path is reserved.", 400, "invalid_path");
+  }
+  return path;
 }
 
 function queryOf(c) {
@@ -60,6 +71,8 @@ export function createApp(env = process.env, deps = {}) {
     if (c.req.method === "OPTIONS") return next();
     const path = c.req.path;
     if (path === "/" || path === "/health" || path === "/content") return next();
+    // The Azure Blob facade has its own Shared Key authentication.
+    if (path === "/blob" || path.startsWith("/blob/")) return next();
     if (!cfg.apiKey) return next();
     const got = c.req.header("x-api-key") || c.req.header("authorization")?.replace(/^Bearer\s+/i, "") || "";
     if (!safeEqual(got, cfg.apiKey)) {
@@ -87,6 +100,7 @@ export function createApp(env = process.env, deps = {}) {
         "POST /files/upload-url { path, contentType, size }",
         "POST /files/download-url { path, filename? }",
         "GET|PUT /content (signed, files mode)",
+        "/blob (Azure Blob Storage protocol)",
       ],
     }),
   );
@@ -102,6 +116,9 @@ export function createApp(env = process.env, deps = {}) {
     }),
   );
 
+  // ---------------- Azure Blob protocol facade ----------------
+  app.route("/blob", createBlobApp(cfg, store));
+
   // ---------------- listing ----------------
   app.get("/files", async (c) => {
     const { path } = normalizePath(c.req.query("path") || "");
@@ -112,7 +129,7 @@ export function createApp(env = process.env, deps = {}) {
   });
 
   app.get("/files/stat", async (c) => {
-    const path = requirePath(c.req.query("path"));
+    const path = publicPath(c.req.query("path"));
     const item = await store.stat(path);
     if (!item) return c.json({ error: { code: "not_found", message: "Not found." } }, 404);
     return c.json({ item });
@@ -121,7 +138,7 @@ export function createApp(env = process.env, deps = {}) {
   // ---------------- mutations ----------------
   app.post("/files/folder", async (c) => {
     const data = await jsonBody(c);
-    const path = requirePath(data.path);
+    const path = publicPath(data.path);
     if (await store.stat(path)) {
       return c.json({ error: { code: "conflict", message: "Path already exists." } }, 409);
     }
@@ -131,8 +148,8 @@ export function createApp(env = process.env, deps = {}) {
 
   app.post("/files/move", async (c) => {
     const data = await jsonBody(c);
-    const from = requirePath(data.from);
-    const to = requirePath(data.to);
+    const from = publicPath(data.from);
+    const to = publicPath(data.to);
     if (from === to) throw new XfmError("Source and destination are the same.", 400, "bad_request");
 
     const source = await store.stat(from);
@@ -156,7 +173,7 @@ export function createApp(env = process.env, deps = {}) {
   });
 
   app.delete("/files", async (c) => {
-    const path = requirePath(c.req.query("path"));
+    const path = publicPath(c.req.query("path"));
     const recursive = String(c.req.query("recursive") || "") === "true";
     await store.remove(path, { recursive });
     return c.body(null, 204);
@@ -165,7 +182,7 @@ export function createApp(env = process.env, deps = {}) {
   // ---------------- direct transfer ----------------
   app.post("/files/upload-url", async (c) => {
     const data = await jsonBody(c);
-    const path = requirePath(data.path);
+    const path = publicPath(data.path);
     const contentType = String(data.contentType || guessType(path));
     const size =
       data.size === undefined || data.size === null || data.size === ""
@@ -193,7 +210,7 @@ export function createApp(env = process.env, deps = {}) {
 
   app.post("/files/download-url", async (c) => {
     const data = await jsonBody(c);
-    const path = requirePath(data.path);
+    const path = publicPath(data.path);
     const item = await store.stat(path);
     if (!item) return c.json({ error: { code: "not_found", message: "Not found." } }, 404);
     if (item.isFolder) throw new XfmError("Folders cannot be downloaded.", 400, "is_folder");
@@ -215,7 +232,7 @@ export function createApp(env = process.env, deps = {}) {
     }
     const query = queryOf(c);
     if (query.op !== "get") throw new XfmError("Invalid signed URL.", 403, "forbidden");
-    const path = requirePath(query.path);
+    const path = publicPath(query.path);
     verifyContentSignature(cfg.secret, { ...query, path });
 
     const item = await store.read(path);
@@ -236,7 +253,7 @@ export function createApp(env = process.env, deps = {}) {
     }
     const query = queryOf(c);
     if (query.op !== "put") throw new XfmError("Invalid signed URL.", 403, "forbidden");
-    const path = requirePath(query.path);
+    const path = publicPath(query.path);
     verifyContentSignature(cfg.secret, { ...query, path });
 
     const size = query.size === undefined || query.size === "" ? null : Number(query.size);

@@ -8,11 +8,13 @@
 // The AWS SDK is imported lazily so the files mode (local/container) never
 // pays for it at startup.
 
+import { Readable } from "node:stream";
 import { baseName, keyFor, pathFromKey, XfmError } from "../paths.js";
 import { contentDisposition } from "../content-type.js";
 import {
   fileEntry,
   folderEntry,
+  isInternalPath,
   MAX_FOLDER_OBJECTS,
   paginate,
   tooManyObjects,
@@ -32,6 +34,59 @@ function notFound(error) {
 
 function etag(value) {
   return String(value || "").replaceAll('"', "");
+}
+
+function normMeta(metadata) {
+  if (!metadata || typeof metadata !== "object") return {};
+  const out = {};
+  for (const [key, value] of Object.entries(metadata)) {
+    if (key) out[String(key).toLowerCase()] = String(value);
+  }
+  return out;
+}
+
+function tooLarge(max) {
+  return new XfmError(
+    `File exceeds the ${Math.round(max / 1024 / 1024)} MB limit.`,
+    413,
+    "too_large",
+  );
+}
+
+function toNodeStream(body) {
+  if (body && typeof body.pipe === "function") return body;
+  if (body && typeof body.getReader === "function") return Readable.fromWeb(body);
+  if (typeof body === "string" || body instanceof Uint8Array) return Readable.from([body]);
+  if (body && typeof body[Symbol.asyncIterator] === "function") return Readable.from(body);
+  if (body && typeof body[Symbol.iterator] === "function") return Readable.from(body);
+  throw new XfmError("Missing body.", 400, "bad_request");
+}
+
+async function bodyToBuffer(body, { max = Infinity, size = null } = {}) {
+  if (body === undefined || body === null) {
+    throw new XfmError("Missing body.", 400, "bad_request");
+  }
+  if (typeof body === "string") body = Buffer.from(body);
+  else if (body instanceof Uint8Array && !Buffer.isBuffer(body)) body = Buffer.from(body);
+  if (Buffer.isBuffer(body)) {
+    if (body.length > max) throw tooLarge(max);
+    if (size !== null && size !== undefined && body.length !== Number(size)) {
+      throw new XfmError("Body size does not match the declared size.", 400, "size_mismatch");
+    }
+    return body;
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of toNodeStream(body)) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.length;
+    if (total > max) throw tooLarge(max);
+    chunks.push(buffer);
+  }
+  if (size !== null && size !== undefined && total !== Number(size)) {
+    throw new XfmError("Body size does not match the declared size.", 400, "size_mismatch");
+  }
+  return Buffer.concat(chunks, total);
 }
 
 // Run `fn` over `items` with bounded concurrency. Stops scheduling new work
@@ -89,6 +144,11 @@ export function s3Storage(cfg, deps = {}) {
     const value = key(path);
     return value ? `${value}/` : "";
   };
+  // Raw physical prefix for listFlat (may be a partial blob name, may end in /).
+  const physicalPrefix = (prefix) => {
+    if (!prefix) return keyRoot ? `${keyRoot}/` : "";
+    return keyRoot ? `${keyRoot}/${prefix}` : String(prefix);
+  };
 
   async function headOrNull(objectKey) {
     const { HeadObjectCommand } = await import("@aws-sdk/client-s3");
@@ -144,12 +204,14 @@ export function s3Storage(cfg, deps = {}) {
       );
       for (const entry of out.CommonPrefixes || []) {
         const value = pathFromKey(keyRoot, entry.Prefix);
-        if (value && !folders.has(value)) folders.set(value, folderEntry(value));
+        if (value && !isInternalPath(value) && !folders.has(value)) {
+          folders.set(value, folderEntry(value));
+        }
       }
       for (const object of out.Contents || []) {
         if (object.Key === prefix || object.Key.endsWith("/")) continue;
         const value = pathFromKey(keyRoot, object.Key);
-        if (!value) continue;
+        if (!value || isInternalPath(value)) continue;
         files.push(
           fileEntry(value, {
             size: object.Size ?? 0,
@@ -171,18 +233,21 @@ export function s3Storage(cfg, deps = {}) {
 
   // Folder detection: zero-byte "<path>/" marker or any object under "<path>/".
   async function probeFolder(path) {
-    if (path === "") return { lastModified: null };
+    if (path === "") return { lastModified: null, metadata: {} };
     const prefix = `${key(path)}/`;
     const marker = await headOrNull(prefix);
     if (marker) {
-      return { lastModified: marker.LastModified?.toISOString?.() ?? null };
+      return {
+        lastModified: marker.LastModified?.toISOString?.() ?? null,
+        metadata: normMeta(marker.Metadata),
+      };
     }
     const { ListObjectsV2Command } = await import("@aws-sdk/client-s3");
     const out = await (await client()).send(
       new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, MaxKeys: 1 }),
     );
     if ((out.Contents || []).length > 0 || (out.CommonPrefixes || []).length > 0) {
-      return { lastModified: null };
+      return { lastModified: null, metadata: {} };
     }
     return null;
   }
@@ -197,6 +262,7 @@ export function s3Storage(cfg, deps = {}) {
         lastModified: null,
         etag: null,
         contentType: null,
+        metadata: {},
       };
     }
     const head = await headOrNull(key(path));
@@ -209,6 +275,7 @@ export function s3Storage(cfg, deps = {}) {
         lastModified: head.LastModified?.toISOString?.() ?? null,
         etag: etag(head.ETag),
         contentType: head.ContentType || null,
+        metadata: normMeta(head.Metadata),
       };
     }
     const folder = await probeFolder(path);
@@ -221,13 +288,19 @@ export function s3Storage(cfg, deps = {}) {
       lastModified: folder.lastModified,
       etag: null,
       contentType: null,
+      metadata: folder.metadata,
     };
   }
 
-  async function makeFolder(path) {
+  async function makeFolder(path, { metadata } = {}) {
     const { PutObjectCommand } = await import("@aws-sdk/client-s3");
     await (await client()).send(
-      new PutObjectCommand({ Bucket: bucket, Key: `${key(path)}/`, Body: "" }),
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: `${key(path)}/`,
+        Body: "",
+        ...(metadata !== undefined ? { Metadata: normMeta(metadata) } : {}),
+      }),
     );
     return { name: baseName(path), path };
   }
@@ -239,18 +312,28 @@ export function s3Storage(cfg, deps = {}) {
     return `${bucket}/${encoded}`;
   }
 
-  async function copyObject(db, sourceKey, destKey, sourceSize) {
+  async function copyObject(
+    db,
+    sourceKey,
+    destKey,
+    sourceSize,
+    { replace = false, contentType, metadata } = {},
+  ) {
     const { CopyObjectCommand } = await import("@aws-sdk/client-s3");
     if (sourceSize > MAX_COPY_BYTES) {
       throw new XfmError("Object is too large to copy (5 GB limit).", 413, "too_large");
     }
-    await db.send(
-      new CopyObjectCommand({
-        Bucket: bucket,
-        CopySource: copySourceFor(sourceKey),
-        Key: destKey,
-      }),
-    );
+    const input = {
+      Bucket: bucket,
+      CopySource: copySourceFor(sourceKey),
+      Key: destKey,
+    };
+    if (replace) {
+      input.MetadataDirective = "REPLACE";
+      input.Metadata = normMeta(metadata);
+      if (contentType) input.ContentType = contentType;
+    }
+    await db.send(new CopyObjectCommand(input));
   }
 
   async function move(from, to) {
@@ -297,6 +380,23 @@ export function s3Storage(cfg, deps = {}) {
     return { from, to };
   }
 
+  async function copy(from, to, { contentType, metadata } = {}) {
+    const db = await client();
+    const sourceKey = key(from);
+    const source = await headOrNull(sourceKey);
+    if (!source) throw new XfmError("Source not found.", 404, "not_found");
+    const replace = contentType !== undefined || metadata !== undefined;
+    if (source.ContentLength > MAX_COPY_BYTES) {
+      throw new XfmError("Object is too large to copy (5 GB limit).", 413, "too_large");
+    }
+    await copyObject(db, sourceKey, key(to), source.ContentLength ?? 0, {
+      replace,
+      contentType: contentType !== undefined ? contentType : source.ContentType,
+      metadata: metadata !== undefined ? metadata : source.Metadata,
+    });
+    return { path: to };
+  }
+
   async function remove(path, { recursive = false } = {}) {
     const { DeleteObjectCommand, DeleteObjectsCommand } = await import("@aws-sdk/client-s3");
     const db = await client();
@@ -310,8 +410,13 @@ export function s3Storage(cfg, deps = {}) {
     const keys = await listAll(`${objectKey}/`);
     if (keys.length === 0) throw new XfmError("Not found.", 404, "not_found");
 
-    // Zero-byte "<folder>/" markers do not make a folder "not empty".
-    const content = keys.filter((value) => !value.endsWith("/"));
+    // Zero-byte "<folder>/" markers and internal bookkeeping do not make a
+    // folder "not empty".
+    const content = keys.filter((value) => {
+      if (value.endsWith("/")) return false;
+      const logical = pathFromKey(keyRoot, value);
+      return logical === null || !isInternalPath(logical);
+    });
     if (!recursive && content.length > 0) {
       throw new XfmError("Folder is not empty.", 409, "not_empty");
     }
@@ -328,12 +433,173 @@ export function s3Storage(cfg, deps = {}) {
     return true;
   }
 
-  async function read() {
-    throw new XfmError("Direct content transfer is only available in files mode.", 400, "unsupported");
+  async function read(path, { start, end } = {}) {
+    const { GetObjectCommand } = await import("@aws-sdk/client-s3");
+    const db = await client();
+    const hasRange = start !== undefined || end !== undefined;
+    let rangeHeader;
+    if (hasRange) {
+      const first = Number(start);
+      const lastNumber = end === undefined ? undefined : Number(end);
+      if (
+        !Number.isInteger(first) ||
+        first < 0 ||
+        (lastNumber !== undefined && (!Number.isInteger(lastNumber) || lastNumber < first))
+      ) {
+        throw new XfmError("Invalid range.", 416, "invalid_range");
+      }
+      const last = lastNumber === undefined ? "" : String(lastNumber);
+      rangeHeader = `bytes=${first}-${last}`;
+    }
+    let out;
+    try {
+      out = await db.send(
+        new GetObjectCommand({
+          Bucket: bucket,
+          Key: key(path),
+          ...(rangeHeader ? { Range: rangeHeader } : {}),
+        }),
+      );
+    } catch (error) {
+      if (notFound(error)) return null;
+      if (error?.name === "InvalidRange" || error?.$metadata?.httpStatusCode === 416) {
+        throw new XfmError("Invalid range.", 416, "invalid_range");
+      }
+      throw error;
+    }
+    let size = out.ContentLength ?? 0;
+    let range = null;
+    if (out.ContentRange) {
+      const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(out.ContentRange);
+      if (match) {
+        range = { start: Number(match[1]), end: Number(match[2]) };
+        size = Number(match[3]);
+      }
+    }
+    return {
+      stream: toNodeStream(out.Body),
+      size,
+      contentLength: out.ContentLength ?? size,
+      range,
+      lastModified: out.LastModified?.toISOString?.() ?? null,
+      etag: etag(out.ETag),
+      contentType: out.ContentType || null,
+      metadata: normMeta(out.Metadata),
+    };
   }
 
-  async function write() {
-    throw new XfmError("Direct content transfer is only available in files mode.", 400, "unsupported");
+  async function write(
+    path,
+    body,
+    { size = null, max = Infinity, contentType, metadata } = {},
+  ) {
+    const { PutObjectCommand } = await import("@aws-sdk/client-s3");
+    const db = await client();
+    const buffer = await bodyToBuffer(body, { max, size });
+    const response = await db.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: key(path),
+        Body: buffer,
+        ...(contentType ? { ContentType: contentType } : {}),
+        ...(metadata !== undefined ? { Metadata: normMeta(metadata) } : {}),
+      }),
+    );
+    return {
+      path,
+      size: buffer.length,
+      etag: etag(response?.ETag),
+      contentType: contentType || null,
+      metadata: normMeta(metadata),
+    };
+  }
+
+  async function listFlat(prefix = "", { includeInternal = false } = {}) {
+    const { ListObjectsV2Command } = await import("@aws-sdk/client-s3");
+    const db = await client();
+    const physical = physicalPrefix(prefix);
+    const objects = [];
+    let token;
+    do {
+      const out = await db.send(
+        new ListObjectsV2Command({
+          Bucket: bucket,
+          Prefix: physical,
+          ContinuationToken: token,
+        }),
+      );
+      for (const object of out.Contents || []) {
+        if (object.Key.endsWith("/")) continue;
+        const logical = pathFromKey(keyRoot, object.Key);
+        if (!logical || (!includeInternal && isInternalPath(logical))) continue;
+        if (!logical.startsWith(prefix)) continue;
+        objects.push({ key: object.Key, path: logical, size: object.Size ?? 0 });
+        if (objects.length > MAX_FOLDER_OBJECTS) throw tooManyObjects();
+      }
+      token = out.NextContinuationToken;
+    } while (token);
+
+    const entries = [];
+    await mapLimit(objects, COPY_CONCURRENCY, async (object) => {
+      const head = await headOrNull(object.key);
+      if (!head) return;
+      entries.push({
+        path: object.path,
+        name: baseName(object.path),
+        size: head.ContentLength ?? object.size,
+        lastModified: head.LastModified?.toISOString?.() ?? null,
+        etag: etag(head.ETag),
+        contentType: head.ContentType || null,
+        metadata: normMeta(head.Metadata),
+      });
+    });
+    entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return entries;
+  }
+
+  async function setMeta(path, { contentType, metadata } = {}) {
+    const { PutObjectCommand } = await import("@aws-sdk/client-s3");
+    const db = await client();
+    const fileKey = key(path);
+    let objectKey = fileKey;
+    let head = await headOrNull(fileKey);
+
+    if (!head) {
+      const markerKey = `${fileKey}/`;
+      head = await headOrNull(markerKey);
+      if (head) {
+        objectKey = markerKey;
+      } else {
+        const folder = await probeFolder(path);
+        if (!folder) throw new XfmError("Not found.", 404, "not_found");
+        // Folder exists implicitly (child objects only): create its marker so
+        // container metadata has somewhere to live.
+        await db.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: markerKey,
+            Body: "",
+            ...(metadata !== undefined ? { Metadata: normMeta(metadata) } : {}),
+          }),
+        );
+        return { path };
+      }
+    }
+
+    const size = head.ContentLength ?? 0;
+    if (size > MAX_COPY_BYTES) {
+      throw new XfmError("Object is too large to update metadata.", 413, "too_large");
+    }
+    const nextContentType =
+      contentType !== undefined ? contentType : head.ContentType || null;
+    const nextMetadata =
+      metadata !== undefined ? metadata : normMeta(head.Metadata);
+    await copyObject(db, objectKey, objectKey, size, {
+      replace: true,
+      contentType: nextContentType,
+      metadata: nextMetadata,
+    });
+    return { path };
   }
 
   async function presignPut(path, { contentType = "", size = null, expiresIn } = {}) {
@@ -374,12 +640,15 @@ export function s3Storage(cfg, deps = {}) {
   return {
     mode: "s3",
     list,
+    listFlat,
     stat,
     mkdir: makeFolder,
     move,
+    copy,
     remove,
     read,
     write,
+    setMeta,
     presignPut,
     presignGet,
   };

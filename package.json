@@ -16,6 +16,7 @@
     "hono": "^4.13.16"
   },
   "devDependencies": {
+    "@azure/storage-blob": "^12.34.0",
     "@types/bun": "latest"
   }
 }

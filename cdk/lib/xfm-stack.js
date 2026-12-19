@@ -20,6 +20,9 @@
 //                     root + path, so the full key is files/<root>/<path>.
 //   maxUploadMb       XFM_MAX_UPLOAD_MB (default 20)
 //   presignTtl        XFM_PRESIGN_TTL seconds (default 900)
+//   blobAccount       XFM_BLOB_ACCOUNT (default "xfm")
+//   blobKey           XFM_BLOB_KEY (base64 account key). Prefer the
+//                     XFM_BLOB_KEY env var; required outside xfmEnv=dev.
 //   localEndpoint     emulator URL → AWS_ENDPOINT_URL + XFM_S3_ENDPOINT
 'use strict'
 const path = require('node:path')
@@ -86,6 +89,8 @@ class XfmStack extends cdk.Stack {
 
     // ---------- Lambda env ----------
     const apiKey = process.env.XFM_API_KEY || String(ctx(this, 'apiKey', ''))
+    const blobAccount = String(ctx(this, 'blobAccount', 'xfm')).toLowerCase()
+    const blobKey = process.env.XFM_BLOB_KEY || String(ctx(this, 'blobKey', ''))
     const fnEnv = {
       XFM_ENV: String(ctx(this, 'xfmEnv', 'production')),
       XFM_MODE: 's3',
@@ -94,8 +99,10 @@ class XfmStack extends cdk.Stack {
       XFM_ROOT: String(ctx(this, 'root', '')),
       XFM_MAX_UPLOAD_MB: String(ctx(this, 'maxUploadMb', '20')),
       XFM_PRESIGN_TTL: String(ctx(this, 'presignTtl', '900')),
+      XFM_BLOB_ACCOUNT: blobAccount,
     }
     if (apiKey) fnEnv.XFM_API_KEY = apiKey
+    if (blobKey) fnEnv.XFM_BLOB_KEY = blobKey
     if (corsOrigins.length) fnEnv.XFM_CORS_ORIGINS = corsOrigins.join(',')
 
     const localEndpoint = String(ctx(this, 'localEndpoint', ''))

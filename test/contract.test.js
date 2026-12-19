@@ -20,6 +20,12 @@ function streamOf(text) {
   });
 }
 
+async function readText(stream) {
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 function makeFilesStore() {
   const dir = mkdtempSync(join(tmpdir(), "xfm-contract-"));
   const store = filesStorage({
@@ -101,6 +107,71 @@ function runContract(name, make) {
         await expect(store.remove("moved", { recursive: false })).rejects.toThrow(XfmError);
         await store.remove("moved", { recursive: true });
         expect(await store.stat("moved")).toBeNull();
+      } finally {
+        cleanup();
+      }
+    });
+
+    test("metadata, range reads, copy, setMeta, listFlat and internal paths", async () => {
+      const { store, cleanup } = make();
+      try {
+        await store.mkdir("extra");
+        await store.write("extra/a.txt", "hello world", {
+          contentType: "text/plain",
+          metadata: { Owner: "Andrey" },
+        });
+
+        const file = await store.stat("extra/a.txt");
+        expect(file.contentType).toBe("text/plain");
+        expect(file.metadata).toEqual({ owner: "Andrey" });
+
+        const part = await store.read("extra/a.txt", { start: 2, end: 4 });
+        expect(await readText(part.stream)).toBe("llo");
+        expect(part.size).toBe(11);
+        expect(part.contentLength).toBe(3);
+        expect(part.range).toEqual({ start: 2, end: 4 });
+        expect(part.contentType).toBe("text/plain");
+        expect(part.metadata).toEqual({ owner: "Andrey" });
+
+        await store.copy("extra/a.txt", "extra/copied.txt");
+        const copied = await store.stat("extra/copied.txt");
+        expect(copied.contentType).toBe("text/plain");
+        expect(copied.metadata).toEqual({ owner: "Andrey" });
+
+        await store.setMeta("extra/copied.txt", { metadata: { Tag: "x" } });
+        const relabeled = await store.stat("extra/copied.txt");
+        expect(relabeled.contentType).toBe("text/plain");
+        expect(relabeled.metadata).toEqual({ tag: "x" });
+
+        await store.copy("extra/a.txt", "extra/other.txt", {
+          contentType: "text/plain",
+          metadata: { Other: "yes" },
+        });
+        expect((await store.stat("extra/other.txt")).metadata).toEqual({ other: "yes" });
+
+        // Reserved `.xfm-*` paths are hidden from listings (metadata sidecars
+        // in files mode, staged blocks in both modes).
+        await store.write("extra/.xfm-staging/hidden", "secret");
+        const listed = await store.list("extra", { limit: 100 });
+        expect(listed.files.map((item) => item.name)).toEqual([
+          "a.txt",
+          "copied.txt",
+          "other.txt",
+        ]);
+
+        await store.mkdir("extra/sub");
+        await store.write("extra/sub/nested.txt", "nested");
+        const flat = await store.listFlat("extra/");
+        expect(flat.map((item) => item.path)).toEqual([
+          "extra/a.txt",
+          "extra/copied.txt",
+          "extra/other.txt",
+          "extra/sub/nested.txt",
+        ]);
+        expect((await store.listFlat("extra/other")).map((item) => item.path)).toEqual([
+          "extra/other.txt",
+        ]);
+        expect(flat.find((item) => item.path === "extra/a.txt").contentType).toBe("text/plain");
       } finally {
         cleanup();
       }
