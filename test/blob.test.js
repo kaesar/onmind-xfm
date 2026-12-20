@@ -476,20 +476,37 @@ describe("Azure Blob facade", () => {
     }
   });
 
-  test("production configuration requires a blob account key", () => {
+  test("production configuration requires blob and S3 facade secrets", () => {
     expect(() =>
       configFromEnv({ XFM_ENV: "production", XFM_MODE: "files", XFM_SECRET: "test" }),
     ).toThrow(/XFM_BLOB_KEY/);
+    expect(() =>
+      configFromEnv({
+        XFM_ENV: "production",
+        XFM_MODE: "files",
+        XFM_SECRET: "test",
+        XFM_BLOB_KEY: "a2V5",
+      }),
+    ).toThrow(/XFM_S3_FACADE_SECRET_KEY/);
     const cfg = configFromEnv({
       XFM_ENV: "production",
       XFM_MODE: "files",
       XFM_SECRET: "test",
       XFM_BLOB_ACCOUNT: "MyAccount",
       XFM_BLOB_KEY: "a2V5",
+      XFM_S3_FACADE_ACCESS_KEY: "AKIDTEST",
+      XFM_S3_FACADE_SECRET_KEY: "s3-secret",
+      XFM_S3_FACADE_REGION: "eu-west-1",
     });
     expect(cfg.blob).toEqual({
       account: "myaccount",
       key: "a2V5",
+      requireAuth: true,
+    });
+    expect(cfg.s3Facade).toEqual({
+      accessKey: "AKIDTEST",
+      secretKey: "s3-secret",
+      region: "eu-west-1",
       requireAuth: true,
     });
   });

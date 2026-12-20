@@ -58,6 +58,13 @@ export function configFromEnv(env = process.env) {
     throw new Error("xfm: Azure Blob facade requires XFM_BLOB_KEY outside dev");
   }
 
+  const s3FacadeAccessKey = String(env.XFM_S3_FACADE_ACCESS_KEY || "xfm").trim() || "xfm";
+  const s3FacadeSecretKey = String(env.XFM_S3_FACADE_SECRET_KEY || "");
+  if (envName !== "dev" && !s3FacadeSecretKey) {
+    throw new Error("xfm: S3 facade requires XFM_S3_FACADE_SECRET_KEY outside dev");
+  }
+  const s3FacadeRegion = String(env.XFM_S3_FACADE_REGION || "us-east-1").trim() || "us-east-1";
+
   const defaultOrigins =
     envName === "dev" ? "http://localhost:4200,http://localhost:3000" : "";
   const cors = list(env.XFM_CORS_ORIGINS ?? defaultOrigins);
@@ -80,6 +87,12 @@ export function configFromEnv(env = process.env) {
       account: blobAccount,
       key: blobKey,
       requireAuth: Boolean(blobKey) || envName !== "dev",
+    },
+    s3Facade: {
+      accessKey: s3FacadeAccessKey,
+      secretKey: s3FacadeSecretKey,
+      region: s3FacadeRegion,
+      requireAuth: Boolean(s3FacadeSecretKey) || envName !== "dev",
     },
     files: {
       dir: String(env.XFM_DATA_DIR || "./files"),

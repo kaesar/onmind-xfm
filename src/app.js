@@ -1,9 +1,10 @@
 // OnMind-XFM HTTP API (Hono).
 //
 // Auth: `x-api-key` for every API route (when XFM_API_KEY is set), except
-// /health, /content and /blob. /content is protected by an HMAC signature
+// /health, /content, /blob and /s3. /content is protected by an HMAC signature
 // because it is called by the browser directly (files mode), exactly like an
-// S3 presigned URL would be. /blob enforces Azure Shared Key auth.
+// S3 presigned URL would be. /blob enforces Azure Shared Key auth and /s3
+// enforces AWS Signature V4 auth.
 
 import { timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
@@ -14,6 +15,7 @@ import { contentDisposition, guessType, safeFilename } from "./content-type.js";
 import { baseName, normalizePath, requirePath, XfmError } from "./paths.js";
 import { verifyContentSignature } from "./sign.js";
 import { createBlobApp } from "./facade/blob/index.js";
+import { createS3App } from "./facade/s3/index.js";
 import { storageFromConfig } from "./storage/index.js";
 import { isDescendant, isInternalPath } from "./storage/listing.js";
 
@@ -71,8 +73,9 @@ export function createApp(env = process.env, deps = {}) {
     if (c.req.method === "OPTIONS") return next();
     const path = c.req.path;
     if (path === "/" || path === "/health" || path === "/content") return next();
-    // The Azure Blob facade has its own Shared Key authentication.
+    // The Azure Blob and S3 facades have their own protocol authentication.
     if (path === "/blob" || path.startsWith("/blob/")) return next();
+    if (path === "/s3" || path.startsWith("/s3/")) return next();
     if (!cfg.apiKey) return next();
     const got = c.req.header("x-api-key") || c.req.header("authorization")?.replace(/^Bearer\s+/i, "") || "";
     if (!safeEqual(got, cfg.apiKey)) {
@@ -101,6 +104,7 @@ export function createApp(env = process.env, deps = {}) {
         "POST /files/download-url { path, filename? }",
         "GET|PUT /content (signed, files mode)",
         "/blob (Azure Blob Storage protocol)",
+        "/s3 (AWS S3 protocol, minimal SDK core)",
       ],
     }),
   );
@@ -118,6 +122,9 @@ export function createApp(env = process.env, deps = {}) {
 
   // ---------------- Azure Blob protocol facade ----------------
   app.route("/blob", createBlobApp(cfg, store));
+
+  // ---------------- minimal S3 protocol facade ----------------
+  app.route("/s3", createS3App(cfg, store));
 
   // ---------------- listing ----------------
   app.get("/files", async (c) => {

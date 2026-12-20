@@ -23,6 +23,10 @@
 //   blobAccount       XFM_BLOB_ACCOUNT (default "xfm")
 //   blobKey           XFM_BLOB_KEY (base64 account key). Prefer the
 //                     XFM_BLOB_KEY env var; required outside xfmEnv=dev.
+//   s3FacadeAccessKey XFM_S3_FACADE_ACCESS_KEY (default "xfm")
+//   s3FacadeSecretKey XFM_S3_FACADE_SECRET_KEY. Prefer the env var; required
+//                     outside xfmEnv=dev for the minimal /s3 facade.
+//   s3FacadeRegion    XFM_S3_FACADE_REGION (default "us-east-1")
 //   localEndpoint     emulator URL → AWS_ENDPOINT_URL + XFM_S3_ENDPOINT
 'use strict'
 const path = require('node:path')
@@ -91,6 +95,12 @@ class XfmStack extends cdk.Stack {
     const apiKey = process.env.XFM_API_KEY || String(ctx(this, 'apiKey', ''))
     const blobAccount = String(ctx(this, 'blobAccount', 'xfm')).toLowerCase()
     const blobKey = process.env.XFM_BLOB_KEY || String(ctx(this, 'blobKey', ''))
+    const s3FacadeAccessKey =
+      String(ctx(this, 's3FacadeAccessKey', 'xfm')).trim() || 'xfm'
+    const s3FacadeSecretKey =
+      process.env.XFM_S3_FACADE_SECRET_KEY || String(ctx(this, 's3FacadeSecretKey', ''))
+    const s3FacadeRegion =
+      String(ctx(this, 's3FacadeRegion', 'us-east-1')).trim() || 'us-east-1'
     const fnEnv = {
       XFM_ENV: String(ctx(this, 'xfmEnv', 'production')),
       XFM_MODE: 's3',
@@ -100,9 +110,12 @@ class XfmStack extends cdk.Stack {
       XFM_MAX_UPLOAD_MB: String(ctx(this, 'maxUploadMb', '20')),
       XFM_PRESIGN_TTL: String(ctx(this, 'presignTtl', '900')),
       XFM_BLOB_ACCOUNT: blobAccount,
+      XFM_S3_FACADE_ACCESS_KEY: s3FacadeAccessKey,
+      XFM_S3_FACADE_REGION: s3FacadeRegion,
     }
     if (apiKey) fnEnv.XFM_API_KEY = apiKey
     if (blobKey) fnEnv.XFM_BLOB_KEY = blobKey
+    if (s3FacadeSecretKey) fnEnv.XFM_S3_FACADE_SECRET_KEY = s3FacadeSecretKey
     if (corsOrigins.length) fnEnv.XFM_CORS_ORIGINS = corsOrigins.join(',')
 
     const localEndpoint = String(ctx(this, 'localEndpoint', ''))

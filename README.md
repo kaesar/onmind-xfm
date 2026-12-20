@@ -5,12 +5,19 @@ rename, move and delete through a JSON API plus signed transfer URLs. It runs
 against a real S3 bucket (cloud/Lambda) or a local directory (dev/container)
 with the same contract in both modes.
 
+Besides introduces API compatible with Azure Blob Storage. Imagine that you can use Blob Storage service compatible in AWS.
+
+## Features
+
 - Bun + Hono, no build step.
 - Runs as a container (`bun src/dev.js`) or as an AWS Lambda
   (`src/lambda.handler`, Node.js 24).
-- Two storage modes:
+- Two storage modes (as gateway):
   - `files` — local directory (`XFM_DATA_DIR`), signed `/content` URLs.
   - `s3` — private bucket, real S3 presigned PUT/GET URLs.
+- Two API facades (for SDKs):
+  - Azure Blob Storage (full)
+  - S3 (minimal)
 
 Any client can use it: send `x-api-key`, read JSON, and transfer bytes against
 the presigned URLs. There is no UI or frontend dependency in this repository.
@@ -19,8 +26,10 @@ the presigned URLs. There is no UI or frontend dependency in this repository.
 
 All API routes require `x-api-key` when `XFM_API_KEY` is set. `/health`,
 `/` and `/content` are exempt (`/content` has its own HMAC signature), and
-`/blob` implements the Azure Blob Storage protocol with Azure Shared Key auth
-(see below).
+`/blob` implements the Azure Blob Storage protocol with Azure Shared Key auth;
+`/s3` implements a minimal AWS S3 protocol facade with SigV4 header auth. See
+[`HELP.md`](./HELP.md) for details and SDK examples. Neither protocol facade
+uses `XFM_API_KEY`.
 
 | Method | Path | Body / query | Purpose |
 | --- | --- | --- | --- |
@@ -36,8 +45,11 @@ All API routes require `x-api-key` when `XFM_API_KEY` is set. `/health`,
 | `GET` | `/content` | signed query | Download (files mode) |
 | `PUT` | `/content` | signed query | Upload (files mode) |
 | `*` | `/blob/...` | Azure Blob REST | Azure Blob Storage protocol facade |
+| `*` | `/s3/...` | S3 REST (path-style) | Minimal AWS S3 protocol facade |
 
 Errors are `{ "error": { "code": "...", "message": "..." } }`.
+
+> See [HELP.md](./HELP.md) for more technical context and **SDK** usage.
 
 ### Listing and move contract
 
@@ -81,47 +93,11 @@ Downloads are always served as `Content-Disposition: attachment` with
 `X-Content-Type-Options: nosniff`, so an uploaded HTML/SVG cannot run on the
 XFM/S3 origin.
 
-## Azure Blob Storage protocol facade (`/blob`)
+## Protocol facades (`/blob`, `/s3`)
 
-The same server exposes a pragmatic subset of the Azure Blob REST API (version
-`2023-11-03`) at `/blob`, backed by the same `files` or `s3` storage adapter:
-
-- **Containers** are top-level folders under `XFM_ROOT` (in `s3` mode objects
-  live under `XFM_S3_PREFIX/XFM_ROOT/<container>/...`). Container names follow
-  Azure rules (3-63 lowercase letters, digits, hyphens; no `--`).
-- **Blobs** are files inside a container; blob names support `/` hierarchy via
-  prefixes and delimiters.
-- **Authentication** uses Azure Shared Key. Set `XFM_BLOB_ACCOUNT` (default
-  `xfm`) and `XFM_BLOB_KEY` (base64 account key). `XFM_BLOB_KEY` is required
-  when `XFM_ENV` is not `dev`; in dev an empty key allows anonymous `/blob`
-  access. The facade does not use `XFM_API_KEY`.
-- **Operations**: list containers, create/delete/get container properties and
-  metadata; list blobs (prefix, delimiter, paging, metadata); put/get/head/
-  delete blob; range reads; copy blob (`x-ms-copy-source`); blob metadata and
-  properties; `put block`, `put block list` and `get block list` (block staging).
-- **Metadata and content type** are persisted beside files in `files` mode and
-  as S3 object metadata in `s3` mode. Metadata keys are lowercased. Block
-  staging and metadata sidecars use reserved `.xfm-*` storage paths that are
-  hidden from `/files` and `/blob` listings and rejected as public paths.
-- **Out of scope**: snapshots, leases, SAS tokens, append/page blobs and
-  cross-account copy.
-
-Example with the official SDK (`@azure/storage-blob`):
-
-```js
-const service = BlobServiceClient.fromConnectionString(
-  `DefaultEndpointsProtocol=http;AccountName=xfm;AccountKey=${process.env.XFM_BLOB_KEY};BlobEndpoint=http://localhost:8793/blob;`,
-)
-const container = service.getContainerClient("docs")
-await container.createIfNotExists()
-await container.getBlockBlobClient("hello.txt").upload("hello", 5, {
-  blobHTTPHeaders: { blobContentType: "text/plain" },
-  metadata: { owner: "andrey" },
-})
-```
-
-The container URLs include `/blob` as the endpoint path; the facade verifies
-the Shared Key signature against the actual request path (`/blob/...`).
+`/blob` exposes an Azure Blob Storage subset and `/s3` a minimal AWS S3 subset.
+See [`HELP.md`](./HELP.md) for the Spanish descriptions, SDK examples and design
+diagrams.
 
 ## Local (files mode)
 
@@ -168,9 +144,13 @@ rule for browser presigned transfers, a Lambda (`src/lambda.handler`,
 Node.js 24) and an HTTP API. Set `XFM_API_KEY` in the environment when
 deploying so the key never lands in `cdk.json`. Also set `XFM_BLOB_KEY` (the
 base64 Azure Shared Key account key) — the Lambda starts with `XFM_ENV=production`
-and requires it for `/blob`. Optionally set `blobAccount` via CDK context
-(default `xfm`); `XFM_BLOB_KEY` is passed through from the environment (or
-`-c blobKey=...`).
+and requires it for `/blob`. For the minimal `/s3` facade, set
+`XFM_S3_FACADE_SECRET_KEY` as well (or the CDK context `s3FacadeSecretKey`);
+optionally configure `XFM_S3_FACADE_ACCESS_KEY` (`s3FacadeAccessKey`, default
+`xfm`) and `XFM_S3_FACADE_REGION` (`s3FacadeRegion`, default `us-east-1`).
+`XFM_BLOB_ACCOUNT` defaults to `xfm`; `XFM_BLOB_KEY` and
+`XFM_S3_FACADE_SECRET_KEY` are passed through from the environment (or
+`-c blobKey=...` / `-c s3FacadeSecretKey=...`).
 
 Useful context: `bucketPrefix`, `root` (`XFM_ROOT`), `maxUploadMb`,
 `presignTtl`, `removalPolicy=destroy` for throwaway envs, `localEndpoint` for
@@ -194,9 +174,10 @@ bun test
 Covers path validation, the shared listing/pagination contract, filesystem
 storage, the S3 adapter against an in-memory S3 client, the full HTTP
 contract (auth, upload/download, rename, delete, traversal, tampering), the
-Azure Blob facade over files and S3 backends, and an integration test using
-the official `@azure/storage-blob` SDK against an ephemeral local server
-(including Shared Key signing).
+Azure Blob and minimal S3 facades over files and S3 backends, and integration
+tests using the official `@azure/storage-blob` and `@aws-sdk/client-s3` SDKs
+against an ephemeral local server (including protocol signing and XML/error
+parsing).
 
 An optional integration test runs against any S3-compatible backend when both
 `XFM_TEST_S3_ENDPOINT` and `XFM_TEST_S3_BUCKET` are set (plus `AWS_ACCESS_KEY_ID`
